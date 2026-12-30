@@ -1,0 +1,329 @@
+# Google Home official connector via Google's Home MCP server (Early Access).
+# Docs: https://developers.home.google.com/mcp/home
+# Reference: https://developers.home.google.com/reference/home/mcp
+#
+# Uses curated, typed tools backed by Streamable HTTP MCP calls to
+# https://home.googleapis.com/mcp rather than exposing a generic action tool,
+# so security-sensitive operations (such as locking doors) cannot bypass
+# host-enforced user confirmation. Unlocking doors and other actions prohibited
+# by Home MCP are not exposed.
+slug: google_home
+name: Google Home
+description: >-
+  Inspect Google Home structures, rooms, devices, connectivity and states, and
+  control permitted on/off, brightness, thermostat and door-lock actions via
+  Google's official Home MCP server.
+transport: mcp
+base_url: https://home.googleapis.com
+docs: https://developers.home.google.com/mcp/home
+auth:
+  type: oauth2
+  fields:
+    - name: access_token
+      label: Google OAuth access token
+      help: >-
+        OAuth 2 access token authorized for scope
+        https://www.googleapis.com/auth/home.platform.v2. Supply it from the
+        host's OAuth token store (or CONNECTOR_ACCESS_TOKEN in the CLI).
+      url: https://developers.home.google.com/mcp/home
+  oauth2:
+    authorize_url: https://accounts.google.com/o/oauth2/v2/auth
+    token_url: https://oauth2.googleapis.com/token
+    revoke_url: https://oauth2.googleapis.com/revoke
+    scopes:
+      - https://www.googleapis.com/auth/home.platform.v2
+    pkce: true
+    extra_params:
+      access_type: offline
+      prompt: consent
+check:
+  mcp_tool: list_homes
+  rejected_status: [401, 403]
+mcp:
+  path: /mcp
+  tools:
+    - name: list_homes
+      mcp_tool: list_homes
+      read_only: true
+      description: >-
+        List the Google Home structures (homes) the authenticated user can
+        access, returning each structure's structureId and displayName.
+
+    - name: list_resources
+      mcp_tool: list_home_resources
+      read_only: true
+      description: >-
+        List rooms, devices, supported traits, attributes and command metadata
+        in a Google Home structure (or across all homes). Use this first to
+        discover device IDs, device types and room hierarchy.
+      arguments:
+        - name: structure_id
+          type: string
+          target: structureId
+          description: Optional HomeGraph structure ID to scope discovery to one home.
+        - name: view
+          type: string
+          enum: [VIEW_SUMMARY, VIEW_FULL]
+          description: >-
+            Detail level: VIEW_SUMMARY for high-level resource lists, or
+            VIEW_FULL to include resource metadata, traits and command schemas.
+        - name: resource_ids
+          type: array
+          items: {type: string}
+          target: filter.resourceIds
+          description: Optional list of resource IDs to filter by (for example device@... or room@...).
+        - name: resource_types
+          type: array
+          items: {type: string}
+          target: filter.shortenedResourceTypes
+          description: Optional shortened resource types to filter by (for example GoogleLightDevice).
+        - name: resource_traits
+          type: array
+          items: {type: string}
+          target: filter.shortenedResourceTraits
+          description: Optional shortened trait names to filter by (for example OnOff, LevelControl, Thermostat, DoorLock).
+        - name: page_size
+          type: integer
+          minimum: 1
+          maximum: 500
+          target: pageSize
+          description: Optional maximum number of resources to return per page.
+        - name: page_token
+          type: string
+          target: pageToken
+          description: Optional pagination token from a previous list_resources response.
+
+    - name: list_states
+      mcp_tool: list_home_states
+      read_only: true
+      description: >-
+        Read current device states, trait attributes and connectivity status
+        (resourceConnectivityState) for devices in a Google Home structure.
+      arguments:
+        - name: structure_id
+          type: string
+          target: structureId
+          description: Optional HomeGraph structure ID. Omit to read across all homes.
+        - name: resource_ids
+          type: array
+          items: {type: string}
+          target: resourceSearch.resourceIds
+          description: Optional list of resource IDs to fetch state for.
+        - name: display_names
+          type: array
+          items: {type: string}
+          target: resourceSearch.resourceDisplayNames
+          description: Optional device or room names to match case-insensitively (for example "living room lamp").
+        - name: resource_types
+          type: array
+          items: {type: string}
+          target: resourceSearch.shortenedResourceTypes
+          description: Optional shortened resource types to match.
+        - name: resource_traits
+          type: array
+          items: {type: string}
+          target: filter.shortenedResourceTraits
+          description: Optional trait names to narrow the returned trait states (for example OnOff, Thermostat, DoorLock).
+        - name: freshness
+          type: string
+          enum: [DEFAULT, STALE_READ, MOST_FRESH]
+          description: Optional state freshness level (STALE_READ for lowest latency, DEFAULT for latest Home Graph data).
+        - name: show_synonyms
+          type: boolean
+          target: showSynonyms
+          description: Optional flag to include human-readable synonyms for enum and bitmap attribute values.
+
+    - name: set_power
+      mcp_tool: run_home_actions
+      read_only: false
+      description: >-
+        Turn a device on, off or toggle its power state using the OnOff trait.
+        Discover device_id and device_type with GOOGLE_HOME_LIST_RESOURCES first.
+      arguments:
+        - name: structure_id
+          type: string
+          target: structureId
+          description: Optional HomeGraph structure ID containing the device.
+        - name: device_id
+          type: string
+          required: true
+          target: homeActionRequests[0].id
+          description: Target device resource ID from GOOGLE_HOME_LIST_RESOURCES.
+        - name: device_type
+          type: string
+          required: true
+          target: homeActionRequests[0].type
+          description: Target device resource type from GOOGLE_HOME_LIST_RESOURCES.
+        - name: action
+          type: string
+          required: true
+          enum: ["on", "off", "toggle"]
+          target: homeActionRequests[0].command
+          value_map:
+            "on": OnOff.On
+            "off": OnOff.Off
+            "toggle": OnOff.Toggle
+          description: Power action to execute (on, off, or toggle).
+
+    - name: set_brightness
+      mcp_tool: run_home_actions
+      read_only: false
+      description: >-
+        Set the brightness or level of a dimmable device using the Matter
+        LevelControl trait (MoveToLevelWithOnOff by default, or MoveToLevel).
+      arguments:
+        - name: structure_id
+          type: string
+          target: structureId
+          description: Optional HomeGraph structure ID containing the device.
+        - name: device_id
+          type: string
+          required: true
+          target: homeActionRequests[0].id
+          description: Target device resource ID from GOOGLE_HOME_LIST_RESOURCES.
+        - name: device_type
+          type: string
+          required: true
+          target: homeActionRequests[0].type
+          description: Target device resource type from GOOGLE_HOME_LIST_RESOURCES.
+        - name: level
+          type: integer
+          required: true
+          minimum: 0
+          maximum: 254
+          target: homeActionRequests[0].parameters.level
+          description: Target brightness level (Matter LevelControl UByte 0-254).
+        - name: transition_time
+          type: integer
+          minimum: 0
+          maximum: 65535
+          target: homeActionRequests[0].parameters.transitionTime
+          description: Optional transition duration in tenths of a second.
+        - name: with_on_off
+          type: boolean
+          default: true
+          target: homeActionRequests[0].command
+          value_map:
+            "true": LevelControl.MoveToLevelWithOnOff
+            "false": LevelControl.MoveToLevel
+          description: >-
+            When true (default), also switches the device on/off when moving
+            above or to the minimum level.
+
+    - name: set_thermostat
+      mcp_tool: run_home_actions
+      read_only: false
+      description: >-
+        Set a thermostat's operating mode and/or target heating and cooling
+        setpoints via ExtendedThermostat.SetTemperatureAndMode. Temperatures
+        use Matter hundredths of degrees Celsius (for example 2100 = 21.0 C).
+      static:
+        homeActionRequests[0].command: ExtendedThermostat.SetTemperatureAndMode
+      require_any_of:
+        - mode
+        - heating_target_centidegrees
+        - cooling_target_centidegrees
+      arguments:
+        - name: structure_id
+          type: string
+          target: structureId
+          description: Optional HomeGraph structure ID containing the thermostat.
+        - name: device_id
+          type: string
+          required: true
+          target: homeActionRequests[0].id
+          description: Target thermostat resource ID from GOOGLE_HOME_LIST_RESOURCES.
+        - name: device_type
+          type: string
+          required: true
+          target: homeActionRequests[0].type
+          description: Target thermostat resource type from GOOGLE_HOME_LIST_RESOURCES.
+        - name: mode
+          type: string
+          enum: [Off, Heat, Cool, Auto, Eco]
+          target: homeActionRequests[0].parameters.mode
+          description: Optional thermostat operating mode.
+        - name: heating_target_centidegrees
+          type: integer
+          minimum: 500
+          maximum: 4000
+          target: homeActionRequests[0].parameters.heatingTarget
+          description: Optional heating target in hundredths of degrees Celsius (500 = 5.0 C to 4000 = 40.0 C).
+        - name: cooling_target_centidegrees
+          type: integer
+          minimum: 500
+          maximum: 4000
+          target: homeActionRequests[0].parameters.coolingTarget
+          description: Optional cooling target in hundredths of degrees Celsius (500 = 5.0 C to 4000 = 40.0 C).
+
+    - name: adjust_thermostat
+      mcp_tool: run_home_actions
+      read_only: false
+      description: >-
+        Raise or lower a thermostat's active setpoint(s) by a relative delta
+        via Thermostat.SetpointRaiseLower (steps of 0.1 degrees Celsius).
+      static:
+        homeActionRequests[0].command: Thermostat.SetpointRaiseLower
+      arguments:
+        - name: structure_id
+          type: string
+          target: structureId
+          description: Optional HomeGraph structure ID containing the thermostat.
+        - name: device_id
+          type: string
+          required: true
+          target: homeActionRequests[0].id
+          description: Target thermostat resource ID from GOOGLE_HOME_LIST_RESOURCES.
+        - name: device_type
+          type: string
+          required: true
+          target: homeActionRequests[0].type
+          description: Target thermostat resource type from GOOGLE_HOME_LIST_RESOURCES.
+        - name: mode
+          type: string
+          required: true
+          enum: [Heat, Cool, Both]
+          target: homeActionRequests[0].parameters.mode
+          description: Which setpoint(s) to adjust (Heat, Cool, or Both).
+        - name: amount_decidegrees
+          type: integer
+          required: true
+          minimum: -128
+          maximum: 127
+          target: homeActionRequests[0].parameters.amount
+          description: Signed temperature delta in tenths of degrees Celsius (for example 10 = +1.0 C, -10 = -1.0 C).
+
+    - name: lock_device
+      mcp_tool: run_home_actions
+      read_only: false
+      requires_confirmation: true
+      description: >-
+        Lock a compatible door lock where Google Home MCP permits it. Requires
+        explicit host-enforced user confirmation before execution. Unlocking
+        doors is prohibited by Home MCP and is not supported.
+      arguments:
+        - name: structure_id
+          type: string
+          target: structureId
+          description: Optional HomeGraph structure ID containing the lock.
+        - name: device_id
+          type: string
+          required: true
+          target: homeActionRequests[0].id
+          description: Target lock resource ID from GOOGLE_HOME_LIST_RESOURCES.
+        - name: device_type
+          type: string
+          required: true
+          target: homeActionRequests[0].type
+          description: Target lock resource type from GOOGLE_HOME_LIST_RESOURCES.
+        - name: trait
+          type: string
+          enum: [DoorLock, LockUnlock]
+          default: DoorLock
+          target: homeActionRequests[0].command
+          value_map:
+            DoorLock: DoorLock.LockDoor
+            LockUnlock: LockUnlock.Lock
+          description: >-
+            Lock trait supported by the device (DoorLock for Matter DoorLock.LockDoor
+            or LockUnlock for Google LockUnlock.Lock; defaults to DoorLock).

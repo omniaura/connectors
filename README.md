@@ -1,12 +1,12 @@
 # connectors
 
-Spec-driven API connectors for AI agents, in Go.
+Spec-driven API and MCP connectors for AI agents, in Go.
 
-An app's OpenAPI document plus a short manifest becomes a set of tools a
-model can call: each operation gets a name, a description and a JSON Schema
-for its arguments, and `Execute` sends the call to the app with the person's
-credential attached the way the manifest says. No hosted middleman, no
-per-app code.
+An app's OpenAPI document (or curated Streamable HTTP MCP tool list) plus a
+short manifest becomes a set of tools a model can call: each operation gets a
+name, a description and a JSON Schema for its arguments, and `Execute` sends
+the call to the app with the person's credential attached the way the manifest
+says. No hosted middleman, no per-app code.
 
 ```go
 m, _ := manifests.Get("bluepillow")
@@ -48,13 +48,16 @@ tools:
 
 | Manifest key | Meaning |
 |---|---|
-| `spec` | https URL or a path relative to the manifest |
+| `transport` | `openapi` (default) or `mcp` (Streamable HTTP JSON-RPC 2.0) |
+| `spec` | https URL or a path relative to the manifest (required for `openapi`, omitted for `mcp`) |
 | `base_url` | where requests and credentials go; required unless `auth.type` is `none` |
-| `auth.type` | `bearer`, `header` (with `name`, optional `prefix`), `query` (with `name`), `basic`, `none` |
-| `check` | request that validates credentials; `rejected_status` defaults to `[401, 403]` |
+| `auth.type` | `bearer`, `header` (with `name`, optional `prefix`), `query` (with `name`), `basic`, `oauth2` (with `oauth2.authorize_url`, `token_url`, optional `revoke_url`, `scopes`, `pkce`), `none` |
+| `check` | request (or `mcp_tool`) that validates credentials; `rejected_status` defaults to `[401, 403]` |
+| `mcp` | Streamable HTTP `path` and curated `tools` with typed schemas, `requires_confirmation`, and target mappings |
 | `tools.include` / `exclude` | operation IDs (full or FastAPI-short) or tool names; an entry that matches nothing is an error |
 | `tools.names` | rename the part after the slug: `{operationId: find_hotels}` gives `SLUG_FIND_HOTELS`; a full operation ID wins over a short one |
-| `tools.allow_writes` | `false` keeps only GET and HEAD |
+| `tools.allow_writes` | `false` keeps only GET and HEAD (or `read_only: true` MCP tools) |
+| `tools.require_confirmation` | marks matching tools as requiring host-enforced user confirmation |
 
 ## What the library guarantees
 
@@ -69,8 +72,23 @@ tools:
   required values, `..` path segments and header line breaks are refused with
   an error that names the argument, so a model can correct the call.
 - **Writes are sent once.** Failed requests are never retried automatically.
-  `Tool.ReadOnly` is true only for GET and HEAD; a host that asks a person
-  before a write should ask for every other tool.
+  `Tool.ReadOnly` is true only for GET/HEAD (OpenAPI) or `read_only: true`
+  (MCP); a host that asks a person before a write should ask for every other
+  tool.
+- **Security-sensitive actions require host-enforced confirmation.** Tools
+  marked `Tool.RequiresConfirmation` (such as `GOOGLE_HOME_LOCK_DEVICE`) fail
+  closed with `ErrConfirmationRequired` unless the host confirms them via
+  `WithConfirmer` or `WithToolConfirmation` (or `--confirm` in the CLI). A
+  model-supplied argument can never satisfy this check.
+- **OAuth 2 authorization code flow with PKCE.** Connectors with
+  `auth.type: oauth2` expose `NewState`, `NewPKCE`, `AuthCodeURL`,
+  `ValidateCallbackState`, `ExchangeCode`, `RefreshToken`, and `RevokeToken`.
+  Tokens remain supplied by the host through `Credentials{"access_token": ...}`
+  and never leak into logs or error records.
+- **Clear error classification.** Rate limits (`ErrRateLimited`), revoked or
+  expired OAuth grants (`ErrAuthRevoked`), and missing account subscriptions
+  (`ErrSubscriptionRequired`) are surfaced as typed go-kit `errs` values with
+  appropriate actions (`wait`, `reconnect`, `upgrade`).
 - **App answers are results.** A 404 or 422 comes back as a `Result` with the
   status and body, which is what a model needs to see. Errors are reserved for
   calls that never got an answer, and they follow
@@ -102,13 +120,25 @@ catalog, _ := afagent.PrepareTools(ctx, declared, specs, allow)
 out, err := catalog.Dispatch(ctx, call, declaredFn, afconnect.Dispatcher(c, credsFor))
 ```
 
+## Embedded manifests
+
+- `bluepillow` — Blue Pillow Hotels & Stays (OpenAPI, Bearer API key)
+- `google_home` — Google Home via Google's official Home MCP server
+  (`https://home.googleapis.com/mcp`, Streamable HTTP, OAuth 2 with PKCE and
+  scope `https://www.googleapis.com/auth/home.platform.v2`). Exposes curated
+  discovery, state/connectivity read, on/off, brightness, thermostat, and
+  host-confirmed lock tools. Does not expose a generic `run_home_actions` tool
+  or prohibited actions such as unlocking doors.
+
 ## CLI
 
 ```sh
 go run ./cmd/connectors list
 go run ./cmd/connectors tools bluepillow
+go run ./cmd/connectors tools google_home
 CONNECTOR_API_KEY=pk_anon_... go run ./cmd/connectors check bluepillow
 CONNECTOR_API_KEY=pk_anon_... go run ./cmd/connectors call bluepillow BLUEPILLOW_RESOLVE_DESTINATION '{"name":"Paris"}'
+CONNECTOR_ACCESS_TOKEN=ya29.... go run ./cmd/connectors call --confirm google_home GOOGLE_HOME_LOCK_DEVICE '{"device_id":"device@...","device_type":"DoorLockDevice"}'
 ```
 
 Credentials are read from `CONNECTOR_<FIELD>` environment variables, never
@@ -126,8 +156,8 @@ Blue Pillow keys are anonymous and free:
 
 ## Not yet
 
-OAuth 2, form and multipart bodies, remote `$ref`s, pagination helpers, and
-response shaping. Contributions with a manifest and a test are welcome.
+Form and multipart bodies, remote `$ref`s, pagination helpers, and response
+shaping. Contributions with a manifest and a test are welcome.
 
 ## License
 

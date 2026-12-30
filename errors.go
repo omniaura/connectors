@@ -43,4 +43,28 @@ var (
 	ErrSpecUnavailable = errs.NewFactory(http.StatusBadGateway,
 		"Couldn't load this app's API description.",
 		errs.WithCode("connector_spec_unavailable"))
+	// ErrConfirmationRequired means a security-sensitive tool was called
+	// without explicit host-enforced user confirmation.
+	ErrConfirmationRequired = errs.NewFactory(http.StatusPreconditionRequired,
+		"This action requires explicit user confirmation before it can run.",
+		errs.WithCode("connector_confirmation_required"), errs.WithAction(errs.Action("confirm")))
+	// ErrRateLimited means the app rejected the call due to rate limiting.
+	ErrRateLimited = errs.NewFactory(http.StatusTooManyRequests,
+		"The app is rate-limiting requests right now. Wait a moment and try again.",
+		errs.WithCode("connector_rate_limited"), errs.WithAction(errs.ActionWait))
+	// ErrAuthRevoked means the user's OAuth authorization expired or was
+	// revoked and the account must be reconnected.
+	ErrAuthRevoked = errs.NewFactory(http.StatusUnauthorized,
+		"Your authorization for this app has expired or been revoked. Reconnect the app to continue.",
+		errs.WithCode("connector_auth_revoked"), errs.WithAction(errs.ActionReconnect))
+	// ErrSubscriptionRequired means the connected account lacks a required
+	// plan or subscription for the requested capability.
+	ErrSubscriptionRequired = errs.NewFactory(http.StatusPaymentRequired,
+		"This feature requires an active subscription on the connected account.",
+		errs.WithCode("connector_subscription_required"), errs.WithAction(errs.ActionUpgrade))
+	// ErrOAuthFailed means an OAuth 2 token exchange, refresh or revocation
+	// request failed without indicating a revoked user grant.
+	ErrOAuthFailed = errs.NewFactory(http.StatusBadGateway,
+		"Couldn't complete OAuth sign-in with the app. Try again in a moment.",
+		errs.WithCode("connector_oauth_failed"), errs.WithAction(errs.ActionRetry))
 )
