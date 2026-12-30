@@ -175,6 +175,12 @@ func TestOAuth2ExchangeRefreshRevokeAndErrors(t *testing.T) {
 			case "invalid_grant":
 				w.WriteHeader(http.StatusBadRequest)
 				_, _ = io.WriteString(w, `{"error":"invalid_grant","error_description":"Token has been expired or revoked."}`)
+			case "unauthorized":
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, `{"error":"invalid_token"}`)
+			case "invalid_client":
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, `{"error":"invalid_client","error_description":"Unauthorized client credentials."}`)
 			case "rate_limited":
 				w.Header().Set("Retry-After", "45")
 				w.WriteHeader(http.StatusTooManyRequests)
@@ -237,11 +243,28 @@ func TestOAuth2ExchangeRefreshRevokeAndErrors(t *testing.T) {
 		t.Fatalf("refreshed = %+v", refreshed)
 	}
 
-	// Revoked refresh token surfaces ErrAuthRevoked (ActionReconnect).
+	// Revoked refresh token surfaces ErrAuthRevoked (ActionReconnect), while
+	// expired/reused authorization codes and 401 client errors on ExchangeCode
+	// surface ErrOAuthFailed.
 	tokenMode = "invalid_grant"
-	_, err = c.RefreshToken(ctx, client, tok.RefreshToken)
-	if !connectors.ErrAuthRevoked.Is(err) {
-		t.Fatalf("revoked refresh grant should return ErrAuthRevoked, got %v", err)
+	if _, err := c.ExchangeCode(ctx, client, "expired-code", pkce.Verifier); !connectors.ErrOAuthFailed.Is(err) {
+		t.Fatalf("ExchangeCode invalid_grant should return ErrOAuthFailed, got %v", err)
+	}
+	if _, err := c.RefreshToken(ctx, client, tok.RefreshToken); !connectors.ErrAuthRevoked.Is(err) {
+		t.Fatalf("RefreshToken invalid_grant should return ErrAuthRevoked, got %v", err)
+	}
+
+	tokenMode = "unauthorized"
+	if _, err := c.ExchangeCode(ctx, client, "auth-code-1", pkce.Verifier); !connectors.ErrOAuthFailed.Is(err) {
+		t.Fatalf("ExchangeCode 401 should return ErrOAuthFailed, got %v", err)
+	}
+	if _, err := c.RefreshToken(ctx, client, tok.RefreshToken); !connectors.ErrAuthRevoked.Is(err) {
+		t.Fatalf("RefreshToken 401 should return ErrAuthRevoked, got %v", err)
+	}
+
+	tokenMode = "invalid_client"
+	if _, err := c.RefreshToken(ctx, client, tok.RefreshToken); !connectors.ErrOAuthFailed.Is(err) {
+		t.Fatalf("RefreshToken invalid_client should return ErrOAuthFailed, got %v", err)
 	}
 
 	// Rate-limited token endpoint surfaces ErrRateLimited with RetryAfter.

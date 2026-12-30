@@ -299,7 +299,8 @@ func (c *Connector) postToken(ctx context.Context, cfg *OAuth2Config, form url.V
 		var oe oauth2ErrorBody
 		_ = json.Unmarshal(body, &oe)
 		code := strings.ToLower(strings.TrimSpace(oe.Error))
-		if code == "invalid_grant" || status == http.StatusUnauthorized {
+		if form.Get("grant_type") == "refresh_token" &&
+			(code == "invalid_grant" || (status == http.StatusUnauthorized && code != "invalid_client")) {
 			return OAuth2Token{}, ErrAuthRevoked.New(ctx).AddAttrs(
 				errs.String("connector", c.manifest.Slug),
 				errs.Int("status", status),
