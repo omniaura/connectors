@@ -53,13 +53,19 @@ type Tool struct {
 	OperationID string          `json:"operation_id,omitempty"`
 	Method      string          `json:"method"`
 	Path        string          `json:"path"`
-	// ReadOnly is true for GET and HEAD. Hosts that gate writes behind an
-	// approval should gate every tool that is not ReadOnly.
+	// ReadOnly is true for GET and HEAD (OpenAPI) or tools marked read_only
+	// (MCP). Hosts that gate writes behind an approval should gate every tool
+	// that is not ReadOnly.
 	ReadOnly bool `json:"read_only"`
+	// RequiresConfirmation is true for security-sensitive actions (such as
+	// locking doors) that Execute refuses unless explicit host-enforced user
+	// confirmation is supplied. A model-supplied argument can never satisfy it.
+	RequiresConfirmation bool `json:"requires_confirmation,omitempty"`
 
 	inputs   map[string]input
 	bodyFlat bool
 	hasBody  bool
+	mcpSpec  *mcpToolSpec
 }
 
 type input struct {
@@ -111,25 +117,63 @@ func (r Result) String() string {
 	return string(b)
 }
 
+// ConfirmationRequest describes a security-sensitive tool call awaiting
+// explicit user confirmation from the host.
+type ConfirmationRequest struct {
+	Connector string
+	Tool      string
+	Arguments json.RawMessage
+}
+
+// Confirmer asks the host to explicitly confirm a security-sensitive tool call
+// with the user. Returning nil approves the call; any error cancels execution
+// before anything is sent upstream.
+type Confirmer func(ctx context.Context, req ConfirmationRequest) error
+
+type confirmationKey struct{}
+
+// WithToolConfirmation attaches host-verified user confirmation for a single
+// named tool to ctx. Because the context key is unexported, model-supplied
+// arguments can never forge confirmation.
+func WithToolConfirmation(ctx context.Context, toolName string) context.Context {
+	return context.WithValue(ctx, confirmationKey{}, toolName)
+}
+
+func hasToolConfirmation(ctx context.Context, toolName string) bool {
+	if ctx == nil || toolName == "" {
+		return false
+	}
+	v, ok := ctx.Value(confirmationKey{}).(string)
+	return ok && v == toolName
+}
+
 // Connector is an app's tools bound to its base URL. It holds no
 // credentials; every call takes them, so one Connector serves every person.
 type Connector struct {
-	manifest Manifest
-	base     *url.URL
-	tools    []Tool
-	byName   map[string]int
-	skipped  []spec.Skip
-	client   *http.Client
-	maxBytes int64
-	timeout  time.Duration
+	manifest     Manifest
+	base         *url.URL
+	tools        []Tool
+	byName       map[string]int
+	skipped      []spec.Skip
+	client       *http.Client
+	maxBytes     int64
+	timeout      time.Duration
+	confirmer    Confirmer
+	authorizeURL string
+	tokenURL     string
+	revokeURL    string
 }
 
 type options struct {
-	client   *http.Client
-	baseURL  string
-	specDir  string
-	maxBytes int64
-	timeout  time.Duration
+	client       *http.Client
+	baseURL      string
+	specDir      string
+	maxBytes     int64
+	timeout      time.Duration
+	confirmer    Confirmer
+	authorizeURL string
+	tokenURL     string
+	revokeURL    string
 }
 
 // Option configures a Connector.
@@ -151,6 +195,19 @@ func WithMaxResponseBytes(n int64) Option { return func(o *options) { o.maxBytes
 // WithTimeout bounds one app request.
 func WithTimeout(d time.Duration) Option { return func(o *options) { o.timeout = d } }
 
+// WithConfirmer installs a host callback that explicitly confirms any tool
+// marked RequiresConfirmation before Execute sends the request upstream.
+func WithConfirmer(fn Confirmer) Option { return func(o *options) { o.confirmer = fn } }
+
+// WithOAuth2Endpoints overrides the manifest's OAuth 2 endpoints (for tests).
+func WithOAuth2Endpoints(authorizeURL, tokenURL, revokeURL string) Option {
+	return func(o *options) {
+		o.authorizeURL = authorizeURL
+		o.tokenURL = tokenURL
+		o.revokeURL = revokeURL
+	}
+}
+
 func collect(opts []Option) options {
 	o := options{maxBytes: DefaultMaxResponseBytes, timeout: DefaultTimeout}
 	for _, opt := range opts {
@@ -159,10 +216,15 @@ func collect(opts []Option) options {
 	return o
 }
 
-// Load fetches the manifest's OpenAPI document and builds the connector.
+// Load builds a connector from a manifest. For OpenAPI manifests it fetches
+// and parses the OpenAPI document; for MCP manifests it builds the curated
+// MCP tools without requiring user credentials.
 func Load(ctx context.Context, m Manifest, opts ...Option) (*Connector, error) {
 	if err := m.Validate(); err != nil {
 		return nil, err
+	}
+	if m.Transport == TransportMCP {
+		return NewMCP(m, opts...)
 	}
 	o := collect(opts)
 	data, err := fetchSpec(ctx, m.Spec, o)
@@ -212,6 +274,9 @@ func New(m Manifest, doc *spec.Document, opts ...Option) (*Connector, error) {
 	if err := m.Validate(); err != nil {
 		return nil, err
 	}
+	if m.Transport == TransportMCP {
+		return nil, fmt.Errorf("connector %s: use Load or NewMCP for mcp manifests", m.Slug)
+	}
 	o := collect(opts)
 	baseURL := o.baseURL
 	if baseURL == "" {
@@ -227,14 +292,33 @@ func New(m Manifest, doc *spec.Document, opts ...Option) (*Connector, error) {
 		return nil, fmt.Errorf("connector %s: %w", m.Slug, err)
 	}
 	base, _ := url.Parse(strings.TrimRight(baseURL, "/"))
+	if o.tokenURL != "" {
+		if err := checkBaseURL(o.tokenURL); err != nil {
+			return nil, fmt.Errorf("connector %s: token URL: %w", m.Slug, err)
+		}
+	}
+	if o.authorizeURL != "" {
+		if err := checkBaseURL(o.authorizeURL); err != nil {
+			return nil, fmt.Errorf("connector %s: authorize URL: %w", m.Slug, err)
+		}
+	}
+	if o.revokeURL != "" {
+		if err := checkBaseURL(o.revokeURL); err != nil {
+			return nil, fmt.Errorf("connector %s: revoke URL: %w", m.Slug, err)
+		}
+	}
 	c := &Connector{
-		manifest: m,
-		base:     base,
-		byName:   map[string]int{},
-		skipped:  slices.Clone(doc.Skipped),
-		client:   limitedClient(o.client, o.maxBytes),
-		maxBytes: o.maxBytes,
-		timeout:  o.timeout,
+		manifest:     m,
+		base:         base,
+		byName:       map[string]int{},
+		skipped:      slices.Clone(doc.Skipped),
+		client:       limitedClient(o.client, o.maxBytes),
+		maxBytes:     o.maxBytes,
+		timeout:      o.timeout,
+		confirmer:    o.confirmer,
+		authorizeURL: o.authorizeURL,
+		tokenURL:     o.tokenURL,
+		revokeURL:    o.revokeURL,
 	}
 	allowWrites := m.Tools.AllowWrites == nil || *m.Tools.AllowWrites
 	for _, op := range doc.Operations {
@@ -254,6 +338,9 @@ func New(m Manifest, doc *spec.Document, opts ...Option) (*Connector, error) {
 			c.skipped = append(c.skipped, spec.Skip{Method: op.Method, Path: op.Path, OperationID: op.ID, Reason: err.Error()})
 			continue
 		}
+		if matchOpFilter(m.Tools.RequireConfirmation, op, name) {
+			tool.RequiresConfirmation = true
+		}
 		if _, dup := c.byName[tool.Name]; dup {
 			return nil, fmt.Errorf("connector %s: two operations map to tool %s; rename one with tools.names", m.Slug, tool.Name)
 		}
@@ -263,6 +350,11 @@ func New(m Manifest, doc *spec.Document, opts ...Option) (*Connector, error) {
 	for _, want := range m.Tools.Include {
 		if !c.offers(want) {
 			return nil, fmt.Errorf("connector %s: tools.include names %q, which the document does not offer", m.Slug, want)
+		}
+	}
+	for _, reqConf := range m.Tools.RequireConfirmation {
+		if !c.offers(reqConf) {
+			return nil, fmt.Errorf("connector %s: tools.require_confirmation names %q, which the document does not offer", m.Slug, reqConf)
 		}
 	}
 	// An exclude that matches nothing usually means the document renamed
@@ -301,19 +393,20 @@ func shortOf(t Tool) string {
 	return spec.Operation{ID: t.OperationID, Method: t.Method, Path: t.Path}.ShortID()
 }
 
-func selected(f ToolFilter, op spec.Operation, name string) bool {
-	match := func(list []string) bool {
-		for _, s := range list {
-			if s == op.ID || s == op.ShortID() || s == name {
-				return true
-			}
+func matchOpFilter(list []string, op spec.Operation, name string) bool {
+	for _, s := range list {
+		if s == op.ID || s == op.ShortID() || s == name {
+			return true
 		}
+	}
+	return false
+}
+
+func selected(f ToolFilter, op spec.Operation, name string) bool {
+	if len(f.Include) > 0 && !matchOpFilter(f.Include, op, name) {
 		return false
 	}
-	if len(f.Include) > 0 && !match(f.Include) {
-		return false
-	}
-	return !match(f.Exclude)
+	return !matchOpFilter(f.Exclude, op, name)
 }
 
 var nonName = regexp.MustCompile(`[^A-Za-z0-9]+`)
@@ -545,11 +638,16 @@ func (c *Connector) Skipped() []spec.Skip { return slices.Clone(c.skipped) }
 
 // Execute runs one tool call. Arguments are the JSON object the model sent.
 // Any HTTP answer is a Result, including 4xx and 5xx; the error is for calls
-// that never got an answer or could not be built.
+// that never got an answer or could not be built. Tools with
+// RequiresConfirmation refuse to run unless the host confirms them via
+// WithConfirmer or WithToolConfirmation.
 func (c *Connector) Execute(ctx context.Context, creds Credentials, name string, args json.RawMessage) (Result, error) {
 	t, ok := c.Tool(name)
 	if !ok {
 		return Result{}, ErrUnknownTool.New(ctx).AddAttrs(errs.String("tool", name))
+	}
+	if t.mcpSpec != nil {
+		return c.executeMCP(ctx, creds, t, args)
 	}
 	values := map[string]json.RawMessage{}
 	if trimmed := bytes.TrimSpace(args); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
@@ -624,10 +722,37 @@ func (c *Connector) Execute(ctx context.Context, creds Credentials, name string,
 		}
 		body = b
 	}
+	if err := c.enforceConfirmation(ctx, t, args); err != nil {
+		return Result{}, err
+	}
 	if err := c.authorize(ctx, creds, headers, query); err != nil {
 		return Result{}, err
 	}
 	return c.send(ctx, t.Method, path, t.Path, query, headers, body)
+}
+
+func (c *Connector) enforceConfirmation(ctx context.Context, t Tool, args json.RawMessage) error {
+	if !t.RequiresConfirmation {
+		return nil
+	}
+	if c.confirmer != nil {
+		err := c.confirmer(ctx, ConfirmationRequest{
+			Connector: c.manifest.Slug,
+			Tool:      t.Name,
+			Arguments: slices.Clone(args),
+		})
+		if err == nil {
+			return nil
+		}
+		if ErrConfirmationRequired.Is(err) {
+			return err
+		}
+		return ErrConfirmationRequired.New(ctx).AddError(err).AddAttrs(errs.String("connector", c.manifest.Slug), errs.String("tool", t.Name))
+	}
+	if hasToolConfirmation(ctx, t.Name) {
+		return nil
+	}
+	return ErrConfirmationRequired.New(ctx).AddAttrs(errs.String("connector", c.manifest.Slug), errs.String("tool", t.Name))
 }
 
 func hasDotSegment(path string) bool {
@@ -714,7 +839,7 @@ func (c *Connector) authorize(ctx context.Context, creds Credentials, headers ht
 	switch a.Type {
 	case AuthNone:
 		return nil
-	case AuthBearer:
+	case AuthBearer, AuthOAuth2:
 		key, err := get(a.keyField())
 		if err != nil {
 			return err
@@ -821,6 +946,9 @@ func (c *Connector) result(status int, body []byte) Result {
 // Check validates credentials with the manifest's check request. nil means
 // the app accepted them.
 func (c *Connector) Check(ctx context.Context, creds Credentials) error {
+	if c.manifest.Transport == TransportMCP {
+		return c.checkMCP(ctx, creds)
+	}
 	chk := c.manifest.Check
 	if chk == nil {
 		return ErrNoCheck.New(ctx).AddAttrs(errs.String("connector", c.manifest.Slug))

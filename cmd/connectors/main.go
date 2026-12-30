@@ -3,11 +3,11 @@
 //	connectors list
 //	connectors tools <slug|manifest.yaml>
 //	connectors check <slug|manifest.yaml>
-//	connectors call  <slug|manifest.yaml> <TOOL_NAME> '<json arguments>'
+//	connectors call  [--confirm] <slug|manifest.yaml> <TOOL_NAME> '<json arguments>'
 //
 // Credentials are read from CONNECTOR_<FIELD> environment variables
-// (CONNECTOR_API_KEY for the default api_key field), never from arguments,
-// so they stay out of shell history and process listings.
+// (CONNECTOR_API_KEY for api_key, CONNECTOR_ACCESS_TOKEN for OAuth 2), never
+// from arguments, so they stay out of shell history and process listings.
 package main
 
 import (
@@ -69,11 +69,28 @@ func run(ctx context.Context, args []string) error {
 	if len(args) < 2 {
 		return usage()
 	}
-	c, err := load(ctx, args[1])
+	cmd := args[0]
+	rest := args[1:]
+	confirm := false
+	if cmd == "call" {
+		filtered := make([]string, 0, len(rest))
+		for _, a := range rest {
+			if a == "--confirm" {
+				confirm = true
+				continue
+			}
+			filtered = append(filtered, a)
+		}
+		rest = filtered
+		if len(rest) < 2 {
+			return usage()
+		}
+	}
+	c, err := load(ctx, rest[0])
 	if err != nil {
 		return err
 	}
-	switch args[0] {
+	switch cmd {
 	case "tools":
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
@@ -91,15 +108,20 @@ func run(ctx context.Context, args []string) error {
 		fmt.Println("credentials accepted")
 		return nil
 	case "call":
-		if len(args) < 3 {
-			return usage()
-		}
+		toolName := rest[1]
 		raw := "{}"
-		if len(args) > 3 {
-			raw = args[3]
+		if len(rest) > 2 {
+			raw = rest[2]
 		}
-		r, err := c.Execute(ctx, credentials(c.Manifest()), args[2], json.RawMessage(raw))
+		callCtx := ctx
+		if confirm {
+			callCtx = connectors.WithToolConfirmation(callCtx, toolName)
+		}
+		r, err := c.Execute(callCtx, credentials(c.Manifest()), toolName, json.RawMessage(raw))
 		if err != nil {
+			if connectors.ErrConfirmationRequired.Is(err) {
+				return fmt.Errorf("%w (re-run with --confirm to explicitly confirm this action)", err)
+			}
 			return err
 		}
 		fmt.Println(r.String())
@@ -145,5 +167,5 @@ func usage() error {
   connectors list
   connectors tools <slug|manifest.yaml>
   connectors check <slug|manifest.yaml>          (credentials from CONNECTOR_<FIELD>)
-  connectors call  <slug|manifest.yaml> <TOOL> '<json>'`)
+  connectors call  [--confirm] <slug|manifest.yaml> <TOOL> '<json>'`)
 }
